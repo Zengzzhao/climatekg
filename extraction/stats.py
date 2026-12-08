@@ -83,7 +83,7 @@ def load_json(path: Path) -> dict:
 
 def triplets_from_file(path: Path) -> list[dict]:
     data = load_json(path)
-    triplets = data.get("kg_extraction_triplets", [])
+    triplets = data.get("kg_extraction_triplets", data.get("relations", []))
     if not isinstance(triplets, list):
         return []
     return [triplet for triplet in triplets if isinstance(triplet, dict)]

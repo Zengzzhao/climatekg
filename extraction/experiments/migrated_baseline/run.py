@@ -1,6 +1,5 @@
-"""共享两请求抽取；保留隔离的旧本体、证据核验和Validator。"""
+"""共享关系候选，使用独立模型请求摘录旧流程证据。"""
 import argparse
-import copy
 import os
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -16,11 +15,20 @@ ROOT = Path(__file__).resolve().parents[3]
 BASELINE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / 'extraction'))
 import prompts_zh as current_prompts
+from extract_md_deepseek import (
+    EXTRACTION_REQUESTS, INVENTORY_PROMPT, INVENTORY_REVIEW_PROMPT,
+    RELATION_EXTRACTION_PROMPT, RELATION_EXTRACTION_PROMPT_PATH,
+    load_extraction_candidates, public_extraction, verify_evidence,
+)
 from extract_md_deepseek import extract as shared_extract
 from evaluation_agent import evaluate_data as independent_evaluate_data
+from experiments.migrated_baseline.evidence_agent import EVIDENCE_PROMPT, extract_evidence
 from llm_backend import add_backend_argument, configure_backend, adapt_request, openai_client as OpenAI
+from semantic_prompts import RELATIONS, judge_instruction
+from validation_agent import validate_relation_conditions
 
 BASE_COMMIT = 'cb2e962b1ab836f8ba1060c25895124f43dd1b57'
+EXTRACTION_PROTOCOL = 'unified_legacy_ontology_then_evidence'
 MODULES = ('models', 'scientometrics_ontology', 'evidence_validation_agent',
            'local_formula_evidence', 'validation_agent', 'evaluation_agent',
            'triplet_metrics', 'extract_md_deepseek')
@@ -38,7 +46,7 @@ def frozen_source(name):
 
 
 def prompt_adapter():
-    """仅提示词适配：旧抽取与Validator使用专用模板，详情使用字符串。"""
+    """保留冻结模块对旧抽取模板和属性字符串的要求。"""
     module = types.ModuleType('prompts_zh')
     for name, value in vars(current_prompts).items():
         if not name.startswith('__'):
@@ -47,29 +55,27 @@ def prompt_adapter():
         current_prompts.INDICATOR_DETAILS_PROMPT + '\nevidence 是一个连续原文字符串。\n'
     )
     module.KG_LINKING_PROMPT = current_prompts.LEGACY_KG_LINKING_PROMPT
-    module.VALIDATION_PROMPT = current_prompts.LEGACY_VALIDATION_PROMPT
     return module
 
 
-def legacy_compatible_extraction(data):
-    """Keep the common first response; adapt only detail spans to the old consumer."""
-    result = copy.deepcopy(data)
-    for triplet in result['kg_extraction_triplets']:
-        triplet.pop('evidence', None)
-    for detail in result.get('indicator_details', []):
-        for kind in ('definitions', 'formulas', 'limitations'):
-            for claim in detail[kind]:
-                spans = claim['evidence']
-                if isinstance(spans, list):
-                    claim['evidence'] = next((span for span in spans if claim['text'] in span), '')
-    return result
+def read_candidates(path, raw, document_sha256):
+    """Read a shared candidate snapshot in its original order."""
+    data = json.loads(raw)
+    config = path.parent / 'config.json'
+    if config.is_file():
+        source_sha256 = json.loads(config.read_text(encoding='utf-8')).get('document_sha256')
+        if source_sha256 and source_sha256 != document_sha256:
+            raise ValueError('候选文件对应的论文与给定 Markdown 不一致')
+    if 'relations' in data:
+        return load_extraction_candidates(data)
 
-
-def unified_legacy_extract(client, model, text, max_tokens, thinking='disabled',
-                           complete_formulas=False):
-    """Use the shared two-request extractor, retaining paragraph evidence."""
-    data = shared_extract(client, model, text, max_tokens, thinking, relation_evidence=True)
-    return legacy_compatible_extraction(data)
+    protocol = data.get('extraction_protocol')
+    if not isinstance(protocol, dict) or protocol.get('relation_evidence') != 'deferred' or any(
+        triplet.get('evidence') or 'paragraph' in triplet or 'evidence_validated' in triplet
+        for triplet in data['kg_extraction_triplets']
+    ):
+        raise ValueError('候选文件须为关系取证前的 01_direct_extraction.json')
+    return data
 
 
 @contextmanager
@@ -88,11 +94,6 @@ def legacy_runtime(sources=None):
             sys.modules[name] = module
             exec(compile(sources[name], module.__file__, 'exec'), module.__dict__)
             loaded[name] = module
-        # Keep extraction/Validator frozen, but use the same independent final
-        # judge for paragraph and evidence inputs. Prior valid flags are preserved.
-        loaded['evaluation_agent'].evaluate_data = independent_evaluate_data
-        loaded['extract_md_deepseek'].evaluate_data = independent_evaluate_data
-        loaded['extract_md_deepseek'].extract = unified_legacy_extract
         yield loaded
     finally:
         for name, value in previous.items():
@@ -109,23 +110,22 @@ def save(path, data):
     tmp.replace(path)
 
 
-def gate_validator_input(old):
-    """Send only prior-stage survivors; retain excluded records for the audit."""
-    original=old.validate_data
-    def validate(data,client,provider,model):
-        eligible=[]
-        for t in data['kg_extraction_triplets']:
-            passed=t.get('ontology_conformed') is True and t.get('evidence_validated') is True
-            t['validator_called']=passed
-            if passed:
-                t.pop('validator_skip_reason',None)
-                eligible.append(t)
-            else:
-                t.update(valid=False,validation_response='not_sent_prior_filters',
-                    validator_skip_reason='ontology_failed' if t.get('ontology_conformed') is not True else 'evidence_match_failed')
-        # The list is new; its triplet objects are shared with the audited input.
-        return original(dict(data,kg_extraction_triplets=eligible),client,provider,model)
-    old.validate_data=validate
+def validate_legacy_data(data, client, _provider, model, *, ungated=False):
+    """Collect one shared verdict per eligible candidate, with no retrieval step."""
+    called = passed = 0
+    for triplet in data['kg_extraction_triplets']:
+        ontology_passed = triplet.get('ontology_conformed') is True
+        evidence_passed = triplet.get('evidence_validated') is True
+        if not ungated and not (ontology_passed and evidence_passed):
+            triplet.update(validator_called=False, valid=False, validation_response='not_sent_prior_filters',
+                           validator_skip_reason='evidence_match_failed' if ontology_passed else 'ontology_failed')
+            continue
+        verdict = validate_relation_conditions(client, model, triplet)['verdict']
+        triplet.pop('validator_skip_reason', None)
+        triplet.update(validator_called=True, valid=verdict == 'valid', validation_response=verdict)
+        called += 1
+        passed += triplet['valid']
+    return called, passed
 
 
 def main():
@@ -136,8 +136,11 @@ def main():
     parser.add_argument('--entity-constrained-relations', action='store_true',
                         help='兼容旧命令；当前统一抽取始终约束实体清单端点')
     parser.add_argument('--ungated-validator',action='store_true',
-                        help='Reproduce historical behavior: validate every extracted record, including prior-stage failures')
-    parser.add_argument('--extract-only', action='store_true', help='仅运行联合清单与关系证据两次抽取')
+                        help='Run the shared Validator on every extracted record, including prior-stage failures')
+    parser.add_argument('--candidates', type=Path, help='复用 01_direct_extraction.json 中的固定候选')
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument('--extract-only', action='store_true', help='保存关系候选后结束')
+    scope.add_argument('--evidence-only', action='store_true', help='保存独立取证结果后结束')
     parser.add_argument('--paper-id')
     parser.add_argument('--date', default=datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat())
     parser.add_argument('--model')
@@ -157,22 +160,24 @@ def main():
     sources = {name: frozen_source(name) for name in MODULES}
     hashes = {name: hashlib.sha256(source).hexdigest() for name, source in sources.items()}
     with legacy_runtime(sources) as modules:
-        old = modules['extract_md_deepseek']
-        mode = 'unified_legacy_paragraph'
+        ontology = modules['scientometrics_ontology'].annotate_scientometrics
+        metrics = modules['triplet_metrics']
+        mode = EXTRACTION_PROTOCOL
         if not args.ungated_validator:
-            gate_validator_input(old)
             mode += '_filtered_validator'
-        # 冻结源码不改写；运行时仅用共享两请求抽取替换旧extract，后续处理保留。
         if args.check_only:
             print(json.dumps(dict(base_commit=BASE_COMMIT, mode=mode,
-                entity_constrained_relations=True,extraction_requests=2,
+                entity_constrained_relations=True,extraction_requests=EXTRACTION_REQUESTS,
                 frozen_modules=list(MODULES), source_sha256=hashes, api_calls=0,
-                relation_evidence_schema='paragraph字符串', detail_evidence_schema='联合请求为数组，旧消费者适配为单个连续字符串',
+                relation_evidence_schema='evidence 原文字符串数组',
+                evidence_requests='本体检查通过后，每条候选一次独立请求',
+                detail_evidence_schema='局限性逐字原文数组 evidence_sentences',
                 local_formula_completion=False,
-                evidence_array_wrapping=False, candidate_review=False, evidence_retrieval=False,
+                candidate_review=False, evidence_retrieval=False,
                 condition_role_selection=False, exclusivity='旧提交本体阶段检查，不使用验证后门控',
                 validator_input='all_extracted' if args.ungated_validator else 'ontology_conformed AND evidence_validated',
-                judge_evidence='旧调用方式，直接传paragraph字符串，不添加多片段模板'), ensure_ascii=False, indent=2))
+                validator_implementation='shared_relation_conditions', validator_max_expansions=0,
+                judge_evidence='Validator 和 Evaluator 接收关系的原文片段数组'), ensure_ascii=False, indent=2))
             return
         backend = configure_backend(args)
         if not args.markdown or not args.output:
@@ -182,6 +187,18 @@ def main():
             parser.error('目录已存在，不能覆盖历史实验；请指定新目录')
         markdown = args.markdown.expanduser().read_text(encoding='utf-8-sig')
         if not markdown.strip(): parser.error('原文为空')
+        document_sha256 = hashlib.sha256(markdown.encode()).hexdigest()
+        fixed_candidates = None
+        candidate_sha256 = None
+        if args.candidates:
+            try:
+                path = args.candidates.expanduser().resolve()
+                raw = path.read_bytes()
+                fixed_candidates = read_candidates(path, raw, document_sha256)
+                candidate_sha256 = hashlib.sha256(raw).hexdigest()
+            except (OSError, ValueError, TypeError, KeyError) as error:
+                parser.error(f'无法读取固定候选：{error}')
+        extraction_requests = EXTRACTION_REQUESTS if fixed_candidates is None else 0
         if not 0 <= args.threshold <= 100 or args.max_tokens <= 0:
             parser.error('阈值须为0至100，max-tokens须为正数')
         paper_id = args.paper_id or args.markdown.stem
@@ -190,31 +207,44 @@ def main():
                 parser.error(f'{label}必须是单个非空目录或文件名')
         adapter = sys.modules['prompts_zh']
         prompt_names = ('SYSTEM_INSTRUCTION','METADATA_EXTRACTION','INDICATOR_DETAILS_PROMPT',
-                        'ENTITY_EXTRACTION_PROMPT','KG_LINKING_PROMPT','VALIDATION_PROMPT','EVALUATION_PROMPT')
+                        'ENTITY_EXTRACTION_PROMPT','KG_LINKING_PROMPT','EVALUATION_PROMPT')
         prompts = {name:getattr(adapter,name) for name in prompt_names}
+        prompts.update(INVENTORY_PROMPT=INVENTORY_PROMPT, INVENTORY_REVIEW_PROMPT=INVENTORY_REVIEW_PROMPT,
+                       RELATION_EXTRACTION_PROMPT=RELATION_EXTRACTION_PROMPT, EVIDENCE_PROMPT=EVIDENCE_PROMPT)
+        prompts.update({f'VALIDATOR_{relation}': judge_instruction(relation, 'validator') for relation in RELATIONS})
         save(out/'config.json',dict(service=backend.public_config(),mode=mode,base_commit=BASE_COMMIT,
+            validator_implementation='shared_relation_conditions', validator_max_expansions=0,
             evaluator_implementation='shared_current_independent_evidence_judge',
             evaluator_source_sha256={name:hashlib.sha256((ROOT/'extraction'/name).read_bytes()).hexdigest()
                 for name in ('evaluation_agent.py','evaluation_rubric.py')},
-            entity_constrained_relations=True,extraction_requests=2,
+            entity_constrained_relations=True,extraction_requests=extraction_requests,
+            candidates_sha256=candidate_sha256,evidence_requests_per_conformant_candidate=0 if args.extract_only else 1,
             validator_input='all_extracted' if args.ungated_validator else 'ontology_conformed AND evidence_validated',
-            document_path=str(args.markdown.resolve()),document_sha256=hashlib.sha256(markdown.encode()).hexdigest(),
+            document_path=str(args.markdown.resolve()),document_sha256=document_sha256,
             base_source_sha256=hashes,prompt_sha256={k:hashlib.sha256(v.encode()).hexdigest() for k,v in prompts.items()},
-            options={k:v for k,v in vars(args).items() if k not in ('markdown','output','base_url')},
-            evidence_array_wrapping=False,post_validation_exclusivity=False,
+            options={k:v for k,v in vars(args).items() if k not in ('markdown','output','base_url','candidates')},
+            relation_evidence_schema='evidence 原文字符串数组',post_validation_exclusivity=False,
             unified_extractor_sha256=hashlib.sha256((ROOT/'extraction/extract_md_deepseek.py').read_bytes()).hexdigest(),
-            extraction_only=args.extract_only,
-            comparison_note='共享联合清单一次及基于清单的全部关系和paragraph一次；旧本体/证据匹配/Validator及共享独立Evaluator保留。'))
+            extraction_only=args.extract_only,evidence_only=args.evidence_only,
+            comparison_note='先固定三元组并进行本体检查，再对通过的候选逐条摘录原文。引文逐片匹配全文后交给 Validator。'))
         save(out/'injected_prompts.json',prompts)
         save(out/'relation_stage_adapter.json',dict(endpoint_constraint='inventory',
-            context_added=['entities_extracted','indicator_details'],
-            extraction_requests=2,shared_joint_inventory=True,paragraph_schema_unchanged=True,
-            downstream_stages_unchanged=True))
+            context_added=['entities'],
+            extraction_requests=extraction_requests,shared_joint_inventory=True,
+            relation_evidence=dict(field='evidence',items='verbatim strings',source='separate_llm_request',
+                                   prerequisite='ontology_conformed'),
+            actual_extraction_requests='api_calls/'))
         for name, source in sources.items():
             dest=out/'base_commit_code'/f'{name}.py';dest.parent.mkdir(parents=True,exist_ok=True);dest.write_bytes(source)
         for name, source in [('run.py',Path(__file__).read_bytes()),('prompts_zh.py',(ROOT/'extraction/prompts_zh.py').read_bytes()),
+                             (RELATION_EXTRACTION_PROMPT_PATH.name, RELATION_EXTRACTION_PROMPT_PATH.read_bytes()),
+                             ('evidence_agent.py',(BASELINE_DIR/'evidence_agent.py').read_bytes()),
                              ('evaluation_agent.py',(ROOT/'extraction/evaluation_agent.py').read_bytes()),
                              ('evaluation_rubric.py',(ROOT/'extraction/evaluation_rubric.py').read_bytes()),
+                             ('validation_agent.py',(ROOT/'extraction/validation_agent.py').read_bytes()),
+                             ('semantic_prompts.py',(ROOT/'extraction/semantic_prompts.py').read_bytes()),
+                             ('semantic_judgment.py',(ROOT/'extraction/semantic_judgment.py').read_bytes()),
+                             ('evidence_schema.py',(ROOT/'extraction/evidence_schema.py').read_bytes()),
                              ('extract_md_deepseek.py',(ROOT/'extraction/extract_md_deepseek.py').read_bytes()),
                              ('entity_names.py',(ROOT/'extraction/entity_names.py').read_bytes()),
                              ('extraction_policy.py',(ROOT/'extraction/extraction_policy.py').read_bytes())]:
@@ -232,57 +262,84 @@ def main():
                 return response
             client.chat.completions.create=recorded
             return client
-        old.OpenAI=recording_client
-        if args.extract_only:
-            try:
-                with recording_client(api_key=os.environ['DEEPSEEK_API_KEY'],
-                                      base_url=args.base_url, timeout=180, max_retries=2) as client:
-                    data=old.extract(client,backend.model,markdown,args.max_tokens,args.thinking,
-                                     complete_formulas=False)
-                save(out/'01_direct_extraction.json',data)
-                summary=dict(complete=True,scope='extraction_only',mode=mode,extraction_requests=2,
-                    indicator_entities=len(data['entities_extracted']),
-                    candidates=len(data['kg_extraction_triplets']),
-                    finished_utc=datetime.now(timezone.utc).isoformat())
-                save(out/'summary.json',summary)
-                save(out/'status.json',dict(complete=True,scope='extraction_only'))
-                print(json.dumps(summary,ensure_ascii=False,indent=2))
-                return
-            except BaseException as error:
-                save(out/'status.json',dict(complete=False,error_type=type(error).__name__,message=str(error)))
-                raise
-        argv=['extract_md_deepseek.py','--markdown',str(args.markdown.expanduser()),'--output-root',str(out),
-              '--date',args.date,'--paper-id',paper_id,'--threshold',str(args.threshold),
-              '--max-tokens',str(args.max_tokens),'--thinking',args.thinking]
-        for flag,value in [('--model',args.model),('--validator-model',args.validator_model),
-                           ('--evaluator-model',args.evaluator_model),('--base-url',args.base_url)]:
-            if value is not None: argv += [flag,value]
-        if args.no_local_formula_completion: argv.append('--no-local-formula-completion')
-        previous_argv=sys.argv
+
+        def client_for_stage():
+            return recording_client(api_key=os.environ['DEEPSEEK_API_KEY'],
+                                    base_url=args.base_url, timeout=180, max_retries=2)
+
+        def save_stage(stage, data):
+            path = out / stage / args.date / f'{paper_id}.json'
+            save(path, data)
+            return path
+
         try:
-            sys.argv=argv
-            old.main()  # 两请求抽取适配→旧本体→旧模糊核验→旧Validator→共享Evaluator→旧table3。
-            result=out/'evaluated_papers'/args.date/f'{paper_id}.json'
-            data=json.loads(result.read_text());ts=data['kg_extraction_triplets']
-            kept=[t for t in ts if all(t.get(f) for f in ('ontology_conformed','evidence_validated','valid'))]
-            # 下列均为运行后的结果副本，不写回旧流程数据、不改变判定。
-            save(out/'final_graph.json',dict(paper_entity=data.get('paper_entity'),entities_extracted=data['entities_extracted'],
-                retained_triplets=kept,retention_rule='ontology_conformed AND evidence_validated AND valid；Evaluator不参与筛选'))
-            summary=dict(complete=True,mode=mode,indicator_entities=len(data['entities_extracted']),
-                candidates=len(ts),kept=len(kept),evaluator_positive_kept=sum(t['eval'] for t in kept),
-                validator_input_count=sum(t.get('validator_called',True) for t in ts),
-                validator_pass_count=sum(t.get('validator_called',True) and t['valid'] for t in ts),
-                validator_reject_count=sum(t.get('validator_called',True) and not t['valid'] for t in ts),
-                validator_skipped_count=sum(not t.get('validator_called',True) for t in ts),
-                c_triplet=sum(t['eval'] for t in kept)/len(kept) if kept else None,
-                evaluated_file=str(result),table3_file=str(out/'reports'/args.date/paper_id/'table3.md'),
-                finished_utc=datetime.now(timezone.utc).isoformat())
-            save(out/'summary.json',summary);save(out/'status.json',dict(complete=True));print(json.dumps(summary,ensure_ascii=False,indent=2))
+            if fixed_candidates is None:
+                with client_for_stage() as client:
+                    data = shared_extract(client, backend.model, markdown, args.max_tokens, args.thinking)
+            else:
+                data = fixed_candidates
+            candidate_output = public_extraction(data)
+            # Historical fixed candidates keep their original checkpoint schema.
+            save(out / '01_direct_extraction.json', candidate_output if 'abstract' in data else data)
+            triplets = data['kg_extraction_triplets']
+            evidence_requests = 0
+            if not args.extract_only:
+                if not args.evidence_only:
+                    save_stage('extracted_papers', candidate_output)
+                ontology(data)
+                save_stage('ontology_conformed_papers', data)
+                eligible = [t for t in triplets if t['ontology_conformed']]
+                if eligible:
+                    with client_for_stage() as client:
+                        for triplet in eligible:
+                            triplet['evidence'] = extract_evidence(
+                                client, backend.model, markdown, triplet, args.max_tokens, args.thinking)
+                evidence_requests = len(eligible)
+                data['extraction_protocol'].update(
+                    relation_evidence='separate_llm_quotes', relation_evidence_requests=evidence_requests)
+                # Ontology may orient alternative_to canonically. Match quotes back to
+                # the original candidates so paired comparisons keep their input keys.
+                evidence_rows = [
+                    dict(candidate, evidence=triplet.get('evidence', []))
+                    for candidate, triplet in zip(candidate_output['relations'], triplets, strict=True)
+                ]
+                save(out / '02_relation_evidence.json', dict(candidate_output, relations=evidence_rows))
+
+            summary = dict(complete=True, mode=mode, indicator_entities=len(data['entities_extracted']),
+                           extraction_requests=extraction_requests, relation_evidence_requests=evidence_requests,
+                           candidates=len(triplets))
+            status = dict(complete=True)
+            if args.extract_only or args.evidence_only:
+                scope = 'extraction_only' if args.extract_only else 'evidence_only'
+                summary['scope'] = status['scope'] = scope
+            else:
+                verify_evidence(data, markdown, args.threshold)
+                save_stage('evidence_validated_papers', data)
+                with client_for_stage() as client:
+                    called, passed = validate_legacy_data(
+                        data, client, 'deepseek', args.validator_model or backend.model,
+                        ungated=args.ungated_validator)
+                save_stage('validated_papers', data)
+                with client_for_stage() as client:
+                    independent_evaluate_data(data, client, 'deepseek', args.evaluator_model or backend.model)
+                result = save_stage('evaluated_papers', data)
+                report_dir = out / 'reports' / args.date / paper_id
+                metrics.write_report(metrics.table3(triplets), report_dir, 'table3', [result])
+                kept = [t for t in triplets if all(t[f] for f in ('ontology_conformed', 'evidence_validated', 'valid'))]
+                save(out / 'final_graph.json', public_extraction(data, kept))
+                evaluated_positive = sum(t['eval'] for t in kept)
+                summary.update(kept=len(kept), evaluator_positive_kept=evaluated_positive,
+                               validator_input_count=called, validator_pass_count=passed,
+                               validator_reject_count=called - passed, validator_skipped_count=len(triplets) - called,
+                               c_triplet=evaluated_positive / len(kept) if kept else None,
+                               evaluated_file=str(result), table3_file=str(report_dir / 'table3.md'))
+            summary['finished_utc'] = datetime.now(timezone.utc).isoformat()
+            save(out / 'summary.json', summary)
+            save(out / 'status.json', status)
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
         except BaseException as error:
-            save(out/'status.json',dict(complete=False,error_type=type(error).__name__,message=str(error)))
+            save(out / 'status.json', dict(complete=False, error_type=type(error).__name__, message=str(error)))
             raise
-        finally:
-            sys.argv=previous_argv
 
 
 if __name__=='__main__': main()

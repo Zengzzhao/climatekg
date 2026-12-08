@@ -1,15 +1,17 @@
 # 抽取工程目录
 
-`extraction/` 维护当前科学计量抽取流程。`experiments/` 下保留新流程的批量执行入口、旧科学计量基线，以及独立的气候工具和发布结果分析。下文带日期的实验数字是历史记录；相关 `reports/` 是本地实验产物，仓库不附带这些报告或回归测试。
+`extraction/` 维护当前科学计量抽取流程。`experiments/` 下保留新流程的批量执行入口、旧科学计量基线，以及独立的气候工具和发布结果分析。当前 RCEC 使用方案 2。论文实验的逐关系评分保存在本地 `outputs/rcec_final/`。
 
 ```text
 extraction/
 ├── extract_md_deepseek.py       新流程主入口
 ├── batch_extract.py            科学计量批量入口
 ├── check_api.py                 模型服务兼容性检查，不处理论文
-├── test_deepseek_relation_judge.py 独立关系裁判实验入口
 ├── prompts_zh.py               当前共享中文提示词
-├── compact_evidence.py         主流程默认检索入口
+├── relation_extraction_v6.md   新旧流程共用的 V6 关系抽取提示词
+├── compact_evidence.py         RCEC 默认检索入口与方案 2 冻结参数
+├── evaluate_rcec_test.py       RCEC 与五种基线的测试集评分
+├── ablate_rcec.py               RCEC 测试集 ABC 消融
 ├── evidence_index.py           原文索引及检索
 ├── evidence_selection.py       条件路径与证据集合选择
 ├── relation_evidence.py        证据角色、补检及验证
@@ -22,8 +24,9 @@ extraction/
 ├── .env / .env.example         共享配置，密钥不进入报告
 └── experiments/
     ├── migrated_baseline/
-    │   ├── run.py              严格旧流程对照入口
+    │   ├── run.py              旧基线单篇入口
     │   ├── batch.py            旧流程批量对照入口
+    │   ├── evidence_agent.py   基于全文和固定三元组直接摘录证据
     │   ├── __main__.py         模块启动入口
     │   ├── manifest.json       旧源码来源与SHA256
     │   ├── frozen/             cb2e962的8份原始计算模块
@@ -103,15 +106,9 @@ DEEPSEEK_MODEL=cuc/deepseek
 不拆句、不拆公式块、不拆表格行。普通稀疏入口和定向补检使用同一分片器；
 角色标注也不能重新拆开公式块。历史运行结果与冻结基线保留供复核。
 
-`compact_evidence.py` 保留入口兼容名称，运行配置记录 `semantic-chains` 与完整 chunking 策略。
-关系条件检索仍使用 proof_v2、BM25/固定 BGE 融合（向量权重0.8），首轮最多12个原文单元。
-后续运行角色标注、6段核心选证加最多2段相邻上下文、原文匹配及逐条件Validator，
-并按 evidence-rounds 控制一次可选补检。选证总字符预算仍为14000；该预算限制选择，
-不会把超长语义单元切碎。当前不执行全文证据补查。
+`compact_evidence.py` 是单篇和批量入口共用的 RCEC 实现，运行记录包含冻结参数和分片策略。每种关系使用 `context_expansion` 查询模板，按关系条件建立检索层。各层分别计算 BM25 和 BGE 检索分，并在各路排名前计入辅助线索，随后做加权 RRF。倒数排名常数为 60，BM25 和 BGE 权重分别为 0.04 和 0.96。
 
-Validator 要求明确的当前作者归属，排除并列聚合指标之间的伪组成关系；
-对通过初审的 improves_on 独立核对具名来源的设计与缓解机制，防止不同变体借用证据。
-实验与消融、完整参数和原始 API 记录见 `reports/xd_annotation_tuning_2026-11-12/REPORT.md`。
+每层取前 24 个单元扩展上一层路径，再按累计分保留前 24 条路径。累积分由前缀路径分、当前单元分和跨单元连贯奖励组成，连贯奖励权重为 0.34，重叠惩罚权重为 0。最终按路径顺序展开证据单元，去重，必要时用 `0.5 × 归一化 BM25 + 0.5 × 最高条件分` 补齐，每条关系输出至多 12 个原文单元。辅助线索权重与其余冻结参数见 [默认配置](compact_evidence.py)。
 
 安装 `requirements.txt` 后，将固定 BGE 的 `model.onnx` 和 `tokenizer.json`
 放在 `extraction/embedding_files/bge-small-en-v1.5/`。
@@ -129,39 +126,49 @@ Validator 要求明确的当前作者归属，排除并列聚合指标之间的�
 单篇旧参数 `--experimental-evidence-bge` 作为 `--compact-bge` 的别名读取。
 更换算法后使用新输出目录，实验与批量入口会核对配置和源码快照。
 
-### 联合选证与定向补检（2026-11-05 更新）
+### RCEC 最终实验
 
-2026-11-14 结构探索（候选融合、覆盖/去重、修补、图扩散与多样化束搜索）未替换默认。
-当前仍为 `pool_structure=chains`、`beam_policy=score`：55/65，组合MRR=0.437296。
-可选端点多样化束策略为 `beam_policy=endpoints`：开发集56/65，但前6位覆盖与MRR略降；
-收益仅来自第一篇新增一条关系。10结构内部留一选择为53/65，不支持稳定升级。
-负结果、逐关系原文池及完整审计见 `reports/rcec_structure_comparison_2026-11-14/`。
+开发集用于确定方案及参数，共 787 篇论文和 5,675 条可评测关系。测试集共 338 篇论文和 2,432 条可评测关系。评测使用关系检索的 Top‑12 单元。关系通过率按完整覆盖任意一条标注证据链的关系比例计算。证据召回率先对每条关系计算命中的去重标注片段比例，再跨关系取平均。
 
-2026-11-14 后续依据用户《抽取规则.md》修订条件检索语义，默认 profile 改为
-`context_expansion`，上一轮全部数值参数不变。保留原条件数、端点方向和分层链搜索，
-在原查询后追加通用关系条件语义，并增加多词端点的软词项匹配及紧邻指代语境的检索锚点。
-软锚点不是实体别名认定或关系验证。整批固定65条关系开发集55/65（上一版50/65），
-同配置匹配消融A/B为41/65、45/65，组合MRR分别为0.4373、0.4041、0.4015。
-查询开发使用了全部五篇金标，内部留一不属于独立模板泛化验证。失败的整体重写与OR路径合并方案
-也保留在 `reports/rcec_rule_queries_2026-11-14_round1/` 和 `round2/`，最终报告在 `round3/`。
+| 方法 | 关系通过率 | 证据召回率 |
+| --- | ---: | ---: |
+| RCEC（方案 2） | 77.84% | 65.96% |
+| Hybrid + Rerank | 72.37% | 59.64% |
+| Hybrid | 69.53% | 55.48% |
+| BGE | 58.43% | 45.82% |
+| BM25 | 55.96% | 45.70% |
+| LLM | 49.18% | 32.81% |
 
-2026-11-14 的五篇开发集受限调参保持条件模板、分层评分、链搜索和12单元预算不变。
-默认参数更新为 dense=0.8、endpoint_weight=0.65、neighbor_weight=0.2、math_weight=0.15、beam=24；
-其余有效权重不变，relation_weight/pool_order_weight 两个实验开关均为0。
-开发集完整组合召回50/65，按论文留一选参为48/65，旧RCEC为46/65。
-新参数匹配的A/B消融分别为42/65、45/65；完整方法的MRR仍低于匹配B，不能声称所有指标第一。
-这些论文存在历史开发使用，留一结果不等于独立测试；冻结配置后需要新论文验证。
-搜索方案、每折记录和旧配置快照见 `reports/rcec_grouped_tuning_2026-11-14_round1/`。
-历史实验应使用各自源码快照，不能用新默认值混入旧批次续跑。
+| 消融 | 关系通过率 | 证据召回率 |
+| --- | ---: | ---: |
+| A 共享条件评分 | 68.71% | 56.26% |
+| B 逐单元排序 | 75.66% | 64.29% |
+| C 移除连贯奖励 | 77.71% | 65.40% |
+
+复现需要已划分的测试集（每篇包括 `final.json` 与五种基线的 JSON）、按年份组织的全文 Markdown 和本地 BGE 权重。从仓库根目录运行，实验入口默认使用正式流程的配置。使用新的输出目录会按需生成 BGE 向量缓存，随后 ABC 复用该缓存。
+
+```bash
+python extraction/evaluate_rcec_test.py \
+  --test-root /path/to/data/test --markdown-root /path/to/markdown \
+  --work outputs/rcec_replay/test --workers 2
+
+python extraction/ablate_rcec.py \
+  --test-root /path/to/data/test --markdown-root /path/to/markdown \
+  --full outputs/rcec_replay/test --work outputs/rcec_replay/abc
+```
+
+本地论文数据位于 `outputs/rcec_final/`，包含冻结参数、开发集成绩、测试集主对比、ABC 消融、八类关系分项和逐关系评分。
+
+### 联合选证与定向补检
 
 默认 `coherent` 选证由模型联合审阅检索池中的原文，不再使用角色覆盖增益／长度的贪心评分。
 选择时优先明确绑定准确端点及方向的关系陈述，再保留定义、版本、指代先行词、归属、条件与反证，
-通用选择器默认最多 6 段、14000 原文字符；当前 compact 入口另预留 2 段，
-只从已召回池补齐必要先行语境（公式块及整表已在分片阶段绑定），最终最多 8 段。角色标注仅供阅读参考，
+稀疏入口默认最多 6 段、14,000 个原文字符。RCEC 的 compact 入口另预留 2 段，
+只从已召回池补齐必要先行语境（公式块及整表已在分片阶段绑定），最终最多 8 段，选证不设字符上限。角色标注仅供阅读参考，
 不再以角色覆盖布尔值阻止 Validator 阅读证据。选择器的充分性判断也不能替代 Validator。
 `cover` 参数作为新联合选证的兼容别名，历史贪心实现只存在于历史源码快照；`topk` 仍供消融使用。
 
-Validator 一次调用返回 `verdict`、`reason`、`missing_evidence`、`search_queries`。
+新旧流程及新流程的 `compact`、`sparse` 检索路径统一调用 [`validate_relation_conditions`](validation_agent.py)。Validator 按[八类关系的成立条件](semantic_prompts.py)核对送入的三元组和原文证据。每次调用返回 `verdict`、`reason`、`missing_evidence`、`search_queries` 和逐项检查结果。旧流程每条送验候选仅保存一次二元判定。
 2026-11-18 起删除同证据初判复核：每轮 Validator 只判断一次，首次拒绝直接进入下述定向补检，
 补检并重新选证后再判断一次，仍拒绝即结束；每条候选最多一次补检、两次 Validator 判定。
 共享裁判函数中的 Evaluator 也只判断一次，不触发补检。充分路径之间 OR、路径内必要条件 AND 的判据保留。
@@ -178,32 +185,38 @@ Validator 一次调用返回 `verdict`、`reason`、`missing_evidence`、`search
 
 算法更新后请使用新的实验输出／批次目录。历史结果及 frozen 旧流程不会被重写；旧批次不能混入新算法续跑。
 
-当前新旧方法的抽取统一为2次全文请求：①用相同提示词和Schema联合抽取论文信息、指标实体及属性；②基于联合清单一次抽取全部8种关系。新流程第二次只输出关系，证据交后续检索；旧流程第二次同时输出连续原文paragraph。两边均禁止新增实体端点，统一名称和去重，检查关系标签对应的端点类型。旧消费者需要属性evidence字符串时，仅从联合输出中选择包含属性text的一段原文，不拼接片段。
+### 固定候选与独立取证
 
-不执行实体补漏、全文实体/关系复核、逐目标审计或身份锁定。新流程后续保留依据missing_evidence/search_queries定向召回未看过原文的一次补检，不再调用全文编号原文补查。旧流程运行时由启动器接入共享抽取，frozen源码哈希不变；旧本体、证据匹配、Validator和共享Evaluator继续保留。
+新旧方法使用相同的三次候选抽取请求。先用 V5 提示词 A 联合抽取论文信息、指标实体及属性，再用提示词 B 根据原文独立核验 A 的输出，最后使用 [V6 关系抽取提示词](relation_extraction_v6.md) 从审核后的清单中抽取全部 8 种关系。第三次请求输出关系及其子类型，`component_of` 只保留直接计算依赖。新旧流程都先做本体检查。对通过检查的候选，新流程通过 RCEC 检索原文证据，旧流程逐条调用取证 Agent，从全文直接摘录，返回 `evidence` 字符串数组。候选没有适用引文时，数组为空。见[旧流程取证提示词](experiments/migrated_baseline/evidence_agent.py)。
 
-只运行上述两次抽取、跳过本体/证据检索/Validator/Evaluator：
+候选快照和最终图谱使用 `title`、`doi`、`abstract`、`entities`、`relations`。每个指标包含规范名称 `name`、`aliases`、`description`、`definitions`、`computation` 和 `limitations`。计算记录自然语言说明、公式和变量解释，局限性记录类别、总结及逐字原文。指标通过准入后即保留，缺少的属性分别用空字符串、空数组或空对象表示。例如有计算说明但缺少公式时，`computation.formula` 为 `""`。候选快照的 `evidence` 为空，最终图谱保存通过本体、原文匹配和 Validator 的关系。基础入口在 `final_graph/<date>/<paper-id>.json` 写最终图谱，完整单篇或批量子任务写 `final_graph.json`。
+
+V5 的实体独立核验只审核候选资格、规范名称和属性，禁止补充候选。新流程后续保留依据 `missing_evidence` 和 `search_queries` 定向召回未看过原文的一次补检。旧流程由启动器接入共享抽取，在冻结模块外逐片匹配证据，并将数组交给共享 Validator 和共享 Evaluator。
+
+用同一份 Markdown 运行以下两个命令。第一步运行新流程，保存共享候选和 RCEC 证据。第二步复用这些候选，仅运行旧基线取证。
 
 ```bash
 .venv/bin/python extraction/experiments/full_first_paper.py \
-  --backend zrshuiwu --model deepseek-v4.1-flash-1017 \
-  --extraction-thinking disabled --extract-only \
-  --markdown "/path/to/full.md" --output reports/new_extract_only_run1
-```
+  --backend zrshuiwu --model deepseek-v4.1-flash-1017-b \
+  --extraction-thinking disabled \
+  --markdown "/path/to/full.md" --output reports/shared_candidates
 
-`extract_md_deepseek.py`同样支持`--extract-only`。该模式不初始化检索索引，输出原始抽取结果；不会将空证据当成证据检验通过。两次请求属于当前统一配置，后续实验使用新输出目录，不能混合续跑历史13请求结果。
-
-旧流程仅抽取示例：
-
-```bash
 .venv/bin/python extraction/experiments/migrated_baseline/run.py \
-  --backend zrshuiwu --model deepseek-v4.1-flash-1017 --thinking disabled \
-  --extract-only --markdown "/path/to/full.md" --output reports/old_extract_only_run1
+  --backend zrshuiwu --model deepseek-v4.1-flash-1017-b --thinking disabled \
+  --markdown "/path/to/full.md" \
+  --candidates reports/shared_candidates/01_direct_extraction.json \
+  --evidence-only --output reports/old_evidence_comparison
 ```
 
-新旧对照可以每篇共享一次联合清单响应，再独立调用两个关系请求；实际共3次请求/篇，两个分支各对应2阶段。关系结果独立生成，不能复制一个分支的关系给另一个分支。
+新流程的 `01_direct_extraction.json` 保存共享候选，`04_validated.json` 保存 RCEC 最终证据。旧基线输出 `reports/old_evidence_comparison/02_relation_evidence.json`。`--candidates` 保留输入的候选及顺序，跳过三次候选抽取请求。`--evidence-only` 保存本体结果和取证结果后结束，原文匹配和语义判定留给对照实验。
 
-关系证据原文匹配现与实际旧抽取入口保持相同评分，使用 `RapidFuzz.partial_ratio_alignment`，阈值80，包含边界分数80。对证据数组的每个单元分别与全文评分，全部达到阈值才令 `evidence_validated=true`，不把不相邻片段拼成一个段落后评分。该门控同时用于选证后是否调用Validator及最终原文核验。空数组和空引文不通过。`evidence_match` 保存逐单元得分、判定及严格偏移核对结果；严格偏移仅用于审计，不再作为通过的必要条件。分片与选证仍返回原文单元，指标属性的逐字摘录检查保持原规则。单篇和批量配置均记录 `evidence_matching`；历史实验不重写，新配置使用新输出目录。
+配对对照以 `01_direct_extraction.json` 的候选、方向和顺序为准，取两组对应的 `evidence`，再用相同的模型、原文匹配规则和 Validator 各判断一次。可在实验脚本中对两组调用 [`validate_relation_conditions`](validation_agent.py)。独立完整运行的 `valid` 也使用同一个 Validator，新流程可以在补检后再判断一次。
+
+基础入口 `extract_md_deepseek.py` 也支持 `--extract-only`，按阶段目录保存抽取结果。旧单篇入口的 `--extract-only` 保存 `01_direct_extraction.json` 后退出。
+
+### 原文匹配与批量清单
+
+新旧流程使用 `RapidFuzz.partial_ratio_alignment` 逐片与全文比对，默认阈值为 80，包含边界分数 80。数组非空且每个片段达到阈值时，`evidence_validated=true`。`evidence_match` 记录各片段的评分和判定，新流程额外核对检索片段的原文偏移以供审计。旧流程的阈值可用 `--threshold` 配置。两边在实体核验阶段校对摘要和指标局限性证据的逐字原文。
 
 重点论文可通过 `--paper-list` 指定 JSON 清单，清单包含 `papers` 数组，每项至少含 `paper_id` 和 `document_sha256`。入口会从 `--input-root` 扫描结果中按清单顺序选择论文，校验原文指纹，拒绝重复项、找不到的论文和已改变的原文。该参数与 `--limit`、`--stop-after` 互斥。可先加 `--dry-run` 查看计划，不调用 API。
 
@@ -222,15 +235,6 @@ Validator 一次调用返回 `verdict`、`reason`、`missing_evidence`、`search
 新方法以direct_candidates汇总候选数，读取历史汇总时兼容原expanded_candidates字段，从每篇table3.json读取阶段表。该表仍是按最终标志的回溯统计。
 
 2026-11-11 互斥检查合并到初始本体检查：在端点、类型和方向合法的候选中，同一有向指标对同时出现 `variant_of` 与 `derived_from`，则两条均设置 `ontology_conformed=false`，记录 `relation_constraint_conflict.stage=ontology`，不进入证据检索与 Validator。该规则不再依赖两条关系都通过验证，可能比历史后置互斥多排除候选；Evaluator 仍复评全部候选。历史后置互斥结果保持原样，后续实验须使用新输出目录。冲突可在 `03_ontology.json`（单篇基础入口为 `ontology_conformed_papers`）查看。
-
-## 独立关系裁判实验
-
-`test_deepseek_relation_judge.py` 逐条判定已有 JSON 中的 `relation` 或 `relations` 候选，输出到单独的 JSON。可用 `--prompt-file` 指定系统提示词，用 `--include-reasoning-chain` 附加英文推理链。主流程的 Validator 在 `validation_agent.py` 中，接受原文证据并提供补检反馈。
-
-```bash
-.venv/bin/python extraction/test_deepseek_relation_judge.py \
-  --input /path/to/relations.json --output /path/to/judged.json
-```
 
 ## vLLM 服务商接入
 
@@ -254,12 +258,13 @@ Validator 一次调用返回 `verdict`、`reason`、`missing_evidence`、`search
 
 ## ZRSHUIWU 服务商接入
 
-新旧流程均支持 `--backend zrshuiwu`，默认模型为 `deepseek-v4.1-flash-1017`。在 `extraction/.env` 中追加以下独立配置，原有 `DEEPSEEK_*`（含 CUC）和 `VLLM_*` 可继续保留：
+新旧流程默认使用 ZRSHUIWU，模型为 `deepseek-v4.1-flash-1017-b`。在 `extraction/.env` 中填写以下配置：
 
 ```dotenv
+EXTRACTION_BACKEND=zrshuiwu
 ZRSHUIWU_API_KEY=<个人密钥>
 ZRSHUIWU_BASE_URL=https://llm.zrshuiwu.com/v1
-ZRSHUIWU_MODEL=deepseek-v4.1-flash-1017
+ZRSHUIWU_MODEL=deepseek-v4.1-flash-1017-b
 ```
 
 ```bash
@@ -287,7 +292,7 @@ ZRSHUIWU_MODEL=deepseek-v4.1-flash-1017
 
 `extract_md_deepseek.py` 同样支持 `--backend zrshuiwu --thinking disabled`。抽取、选证、Validator 和 Evaluator 共用所选服务商。该服务直接接收 `thinking.type=disabled/enabled`，无需 vLLM 参数转换；新流程抽取默认仍为 enabled，旧流程默认仍为 disabled，裁判各自保持原配置。2026-11-16 的 `hi` 对照测试中，disabled 不返回 `reasoning_content` 且 `reasoning_tokens=0`，enabled 和省略参数则返回思考内容。
 
-不传 `--backend` 时仍遵循已有 `EXTRACTION_BACKEND`，未配置则使用 `deepseek`；也可显式用 `--backend deepseek` 切回原 DeepSeek/CUC 配置，或 `--backend vllm` 使用原 vLLM 配置。`--model` 和 `--base-url` 可覆盖单次运行的模型及地址。切换服务商应使用新的实验输出目录，避免混合续跑。
+不传 `--backend` 时读取 `EXTRACTION_BACKEND`，该变量未设置时使用 `zrshuiwu`。可传 `--backend deepseek` 选择 DeepSeek/CUC，或传 `--backend vllm` 选择 vLLM。独立运行 Validator 和 Evaluator 时同样读取 `EXTRACTION_BACKEND`。`--model` 和 `--base-url` 可覆盖单次运行的模型及地址。切换服务商应使用新的实验输出目录，避免混合续跑。
 
 2026-11-16 接入检查中，JSON 抽取与二元标签请求均通过；新旧批量入口在合成文档上均正确路由至该服务。旧流程记录了两次成功请求，关闭思考时均为 0 思考 token；新流程首次请求及旧流程后续请求被服务商以 HTTP 403 / `insufficient_user_quota` 拒绝，完整流程尚未验证完成。检查报告、实际请求与失败日志保存在 `reports/zrshuiwu_smoke_2026-11-16/`，补充额度后可使用新目录重测。
 

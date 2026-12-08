@@ -4,6 +4,7 @@ Only exact source excerpts reach the judges. Feedback guides retrieval, never
 becomes evidence, and Evaluator labels never enter selection.
 """
 from dataclasses import asdict
+from functools import partial
 import json
 import re
 
@@ -11,6 +12,7 @@ from evidence_index import EvidenceIndex, EvidenceUnit, entity_match
 from evidence_schema import evidence_text, match_units
 from evidence_selection import ROLES, ROLE_SEARCH_TERMS, paths_for, select_evidence
 from prompts_zh import RELATION_DEFINITIONS
+from validation_agent import parse_feedback, validate_relation_conditions
 
 
 def sentence_spans(text):
@@ -180,13 +182,12 @@ def inline_trace_evidence(index, trace):
 
 
 def collect_evidence(candidate, index, client, model, *, method='coherent', max_rounds=1,
-                     pool_size=12, validator=None, annotator=annotate_pool,
+                     pool_size=12, validator=None, validation_candidate=None, annotator=annotate_pool,
                      selector=select_evidence, retriever=retrieve_expansion):
     if max_rounds not in (0,1) or pool_size<1:
         raise ValueError('Use zero or one expansion and a positive pool size')
     if validator is None:
-        from validation_agent import validate_triplet_with_feedback
-        validator=lambda t:validate_triplet_with_feedback(client,model,t)
+        validator=partial(validate_relation_conditions,client,model)
     roles=sorted({q for path in paths_for(candidate) for q in path})
     query=' '.join(roles)+' '+' '.join(ROLE_SEARCH_TERMS[q] for q in roles)
     pool=[]; supports=[]; trace=[];feedback=None;previous_ids=[];valid=False
@@ -212,9 +213,11 @@ def collect_evidence(candidate, index, client, model, *, method='coherent', max_
         # Annotation coverage is diagnostic. The independent Validator reads the
         # exact selected originals, even when a role annotator missed a condition.
         validator_called=bool(candidate['evidence_validated'])
-        decision=validator(candidate) if validator_called else False
+        # Retrieval can orient a symmetric edge without changing the submitted triple.
+        validation_input = candidate if validation_candidate is None else dict(
+            validation_candidate, evidence=candidate['evidence'])
+        decision=validator(validation_input) if validator_called else False
         if isinstance(decision,dict):
-            from validation_agent import parse_feedback
             feedback=parse_feedback(json.dumps(decision,ensure_ascii=False))
             valid=feedback['verdict']=='valid'
         elif type(decision) is bool:
@@ -251,15 +254,12 @@ def collect_evidence(candidate, index, client, model, *, method='coherent', max_
 
 def collect_chain_evidence(candidate,index,client,model):
     """Opt-in profile tested on the two cross-paragraph indicator relations."""
-    from functools import partial
-    from validation_agent import validate_relation_conditions
-
     relation = candidate['relation']
     oriented = index.orient_alternative(candidate) if relation=='alternative_to' else dict(candidate)
     result = collect_evidence(oriented,index,client,model,max_rounds=0,
         annotator=partial(annotate_pool,decomposed=True,task_scoped=True),
-        selector=partial(select_evidence,decomposed=True,task_scoped=True),
-        validator=partial(validate_relation_conditions,client,model))
+        selector=partial(select_evidence,decomposed=True,task_scoped=True,max_chars=None),
+        validation_candidate=candidate)
     result['evidence_completion']['profile'] = 'relation-chain-350'
     result['evidence_completion']['proof_orientation'] = [
         result['source_entity_instance'],result['target_entity_instance']]
@@ -272,17 +272,15 @@ def collect_chain_evidence(candidate,index,client,model):
 
 
 def collect_indexed_evidence(candidate,index,client,model,*,method='coherent',max_rounds=1):
-    from functools import partial
     from compact_evidence import CompactEvidenceIndex, retrieval_metadata
-    from validation_agent import validate_relation_conditions
 
     if isinstance(index,CompactEvidenceIndex):
         oriented = index.orient_alternative(candidate) if candidate['relation']=='alternative_to' else dict(candidate)
         result = collect_evidence(oriented,index,client,model,method=method,max_rounds=max_rounds,
             annotator=partial(annotate_pool,decomposed=True,task_scoped=True),
             selector=partial(select_evidence,decomposed=True,task_scoped=True,explicit_variant_scopes=True,
-                             limit=8,context_margin=2),
-            validator=partial(validate_relation_conditions,client,model))
+                             limit=8,context_margin=2,max_chars=None),
+            validation_candidate=candidate)
         result['evidence_completion']['proof_orientation'] = [
             result['source_entity_instance'],result['target_entity_instance']]
         for field in ('source_entity_instance','target_entity_instance'):

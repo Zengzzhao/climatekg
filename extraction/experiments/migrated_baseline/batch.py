@@ -17,6 +17,7 @@ ROOT=HERE.parents[2]
 sys.path.insert(0,str(ROOT/'extraction'))
 from llm_backend import add_backend_argument, configure_backend
 from batch_extract import select_papers
+from extract_md_deepseek import EXTRACTION_REQUESTS
 
 
 
@@ -143,7 +144,7 @@ def main():
     scope.add_argument('--paper-list',type=Path,help='Explicit ordered subset with paper IDs and document SHA256')
     parser.add_argument('--entity-constrained-relations',action='store_true',
                         help='Only change legacy relation extraction to consume the indicator inventory')
-    parser.add_argument('--ungated-validator',action='store_true',help='Reproduce historical all-record Validator input')
+    parser.add_argument('--ungated-validator',action='store_true',help='Run the shared Validator on every extracted record')
     parser.add_argument('--retry-failed',action='store_true',help='显式从头重试失败论文，保留原尝试目录；不重跑成功论文')
     parser.add_argument('--model')
     parser.add_argument('--validator-model')
@@ -182,15 +183,18 @@ def main():
     backend=configure_backend(args)
     model=backend.model
     endpoint=backend.base_url
-    sources=[ROOT/'extraction/llm_backend.py',ROOT/'extraction/extract_md_deepseek.py',ROOT/'extraction/entity_names.py',ROOT/'extraction/extraction_policy.py',ROOT/'extraction/batch_extract.py',HERE/'run.py',HERE/'batch.py',HERE/'manifest.json',ROOT/'extraction/prompts_zh.py',ROOT/'extraction/evaluation_agent.py',ROOT/'extraction/evaluation_rubric.py']+sorted((HERE/'frozen').glob('*.py'))
+    sources=[ROOT/'extraction/llm_backend.py',ROOT/'extraction/extract_md_deepseek.py',ROOT/'extraction/entity_names.py',ROOT/'extraction/extraction_policy.py',ROOT/'extraction/batch_extract.py',HERE/'run.py',HERE/'batch.py',HERE/'evidence_agent.py',HERE/'manifest.json',ROOT/'extraction/prompts_zh.py',ROOT/'extraction/evaluation_agent.py',ROOT/'extraction/evaluation_rubric.py',ROOT/'extraction/evidence_schema.py']+sorted((HERE/'frozen').glob('*.py'))
+    sources += [ROOT/'extraction'/name for name in
+                ('validation_agent.py', 'semantic_prompts.py', 'semantic_judgment.py', 'relation_extraction_v6.md')]
     config=dict(backend=backend.name,input_root=str(root),model=model,validator_model=args.validator_model or model,
         evaluator_model=args.evaluator_model or model,endpoint_sha256=digest(endpoint.encode()),
         threshold=args.threshold,max_tokens=args.max_tokens,thinking=args.thinking,
         local_formula_completion=not args.no_local_formula_completion,
         source_sha256={str(p.relative_to(ROOT)):digest(p.read_bytes()) for p in sources})
     config['entity_constrained_relations']=True
-    config['extraction_requests']=2
-    config['extraction_protocol']='unified_legacy_paragraph'
+    config['extraction_requests']=EXTRACTION_REQUESTS
+    config['extraction_protocol']='unified_legacy_ontology_then_evidence'
+    config['evidence_requests_per_conformant_candidate']=1
     config['validator_input']='all_extracted' if args.ungated_validator else 'ontology_conformed AND evidence_validated'
     manifest=dict(config=config,papers=papers,missing_full_md=missing,duplicate_document_groups=duplicate_groups,
                   run_date=datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat())

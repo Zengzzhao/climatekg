@@ -6,19 +6,18 @@ from evidence_chunking import POLICY, chunk_units
 from evidence_index import EvidenceIndex
 from evidence_retrieval import FrozenBGE, RetrievalConfig, RetrievalIndex
 from rcec_rule_queries import RuleQueriesMixin
-from rcec_structure import StructuralRetrievalMixin
 from rcec_score_fusion import ScoreFusionMixin
 
 BEST_FIRST_POOL_CONFIG = RetrievalConfig(
-    method='chains', strategy='semantic', chars=0, sentences=1, dense=.8,
-    anchor=.2, edge=.45, role_profile='context_expansion', endpoint_weight=.65,
-    neighbor_weight=.2, math_weight=.15, attribution_weight=.15, causal_weight=.5,
-    beam=24,
+    method='chains', strategy='semantic', chars=0, sentences=1, score_fusion='rrf',
+    dense=.96, role_profile='context_expansion', beam=24, edge=.34, redundancy=0.,
+    relation_weight=.36, endpoint_weight=.39, anchor=.20, math_weight=.15,
+    neighbor_weight=.20, attribution_weight=.035, causal_weight=.50,
 )
 BEST_FIRST_POOL_PACK = dict(limit=12, retiling=False, chunking='semantic')
 
 
-class CompactEvidenceIndex(ScoreFusionMixin, StructuralRetrievalMixin, RuleQueriesMixin, RetrievalIndex):
+class CompactEvidenceIndex(ScoreFusionMixin, RuleQueriesMixin, RetrievalIndex):
     """Keep the entry-point name; rank whole units without packing or retiling."""
     def __init__(self, markdown, embedder, *, config=None, pack=None):
         config = config or BEST_FIRST_POOL_CONFIG

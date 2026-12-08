@@ -17,6 +17,7 @@ ROOT=HERE.parent
 sys.path.insert(0,str(ROOT/'extraction'))
 from llm_backend import add_backend_argument, configure_backend
 from evidence_schema import EVIDENCE_MATCH_CONFIG
+from evidence_selection import DEFAULT_EVIDENCE_MAX_CHARS
 
 SINGLE_ENTRY=HERE/'experiments/full_first_paper.py'
 
@@ -196,13 +197,15 @@ def main():
     sources=[HERE/name for name in ['llm_backend.py','batch_extract.py','extract_md_deepseek.py','prompts_zh.py',
         'evidence_index.py','evidence_selection.py','evidence_schema.py',
         'relation_evidence.py','scientometrics_ontology.py','validation_agent.py','evaluation_agent.py', 'evaluation_rubric.py',
-        'triplet_metrics.py','experiments/full_first_paper.py']]
-    sources += [HERE/name for name in ('evidence_chunking.py','evidence_retrieval.py','compact_evidence.py')]
+        'triplet_metrics.py','experiments/full_first_paper.py','relation_extraction_v6.md']]
+    sources += [HERE/name for name in ('evidence_chunking.py','evidence_retrieval.py','compact_evidence.py',
+                                      'rcec_rule_queries.py','rcec_score_fusion.py')]
     sources += [HERE/name for name in ('entity_names.py','extraction_policy.py','semantic_prompts.py','semantic_judgment.py','judgment_policy.py')]
     config=dict(evidence_retrieval=args.evidence_retrieval,backend=backend.name,workflow='new_condition_paths',input_root=str(root),model=model,
         endpoint_sha256=digest(endpoint.encode()),workers=args.workers,
         selector='coherent',validator_feedback=True,targeted_expansion=True,
-        pool_size=12,max_expansions=1,limit=6,max_chars=14000,
+        pool_size=12,max_expansions=1,limit=6,
+        max_chars=None if args.evidence_retrieval=='compact' else DEFAULT_EVIDENCE_MAX_CHARS,
         max_tokens=args.extraction_max_tokens,thinking=args.extraction_thinking,
         evidence_matching=dict(EVIDENCE_MATCH_CONFIG),
         source_sha256={str(p.relative_to(ROOT)):digest(p.read_bytes()) for p in sources})

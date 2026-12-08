@@ -12,15 +12,14 @@ import argparse
 import concurrent.futures
 import datetime as dt
 import json
-import json
-import os
 import re
 from functools import partial
 from pathlib import Path
 from typing import Iterable
 
 from dotenv import load_dotenv
-from prompts_zh import VALIDATION_PROMPT, MULTI_EVIDENCE_READING, ENTAILMENT_READING
+from llm_backend import default_model, openai_client as OpenAI, resolve_backend, selected_backend
+from prompts_zh import VALIDATION_PROMPT, MULTI_EVIDENCE_READING
 
 
 from evidence_schema import evidence_text
@@ -73,8 +72,8 @@ def triplet_value(triplet: dict, key: str, fallback_key: str | None = None) -> s
 
 
 def resolve_model(model_arg: str) -> tuple[str, str]:
-    if os.getenv("EXTRACTION_BACKEND") == "vllm":
-        return "deepseek", os.getenv("VLLM_MODEL", "Qwen/Qwen3-32B-AWQ") if model_arg == "vllm" else model_arg
+    if selected_backend() == "vllm":
+        return "deepseek", default_model("vllm") if model_arg == "vllm" else model_arg
     if model_arg.lower() == "gpt":
         return "gpt", DEFAULT_GPT_MODEL
     if model_arg.lower().startswith(("deepseek", "cuc/")):
@@ -83,17 +82,11 @@ def resolve_model(model_arg: str) -> tuple[str, str]:
 
 
 def create_client(provider: str):
-    if provider in ("gpt", "deepseek"):
-        from llm_backend import openai_client as OpenAI
-        if provider == "deepseek":
-            if os.getenv("EXTRACTION_BACKEND") == "vllm":
-                from llm_backend import DEFAULT_VLLM_BASE_URL
-                return OpenAI(api_key=os.getenv("VLLM_API_KEY") or "EMPTY",
-                              base_url=os.getenv("VLLM_BASE_URL") or DEFAULT_VLLM_BASE_URL,
-                              timeout=180, max_retries=2)
-            return OpenAI(api_key=os.environ["DEEPSEEK_API_KEY"],
-                          base_url=os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
-                          timeout=180, max_retries=2)
+    if provider == "deepseek":
+        backend = resolve_backend(selected_backend())
+        return OpenAI(api_key=backend.api_key, base_url=backend.base_url,
+                      timeout=180, max_retries=2)
+    if provider == "gpt":
         return OpenAI()
     from google import genai
 
@@ -187,28 +180,8 @@ def parse_feedback(content: str) -> dict:
     return result
 
 
-def validate_triplet_with_feedback(client, model: str, triplet: dict) -> dict:
-    """New pipeline: one verdict plus actionable evidence needs in one call."""
-    prompt = validation_prompt(triplet).replace('只回答 valid 或 invalid，不解释。', '')
-    instruction = ENTAILMENT_READING + '''\n只返回 JSON：{"verdict":"invalid","reason":"具体判定理由","missing_evidence":["待核查的原文内容"],"search_queries":["定向检索词"]}。
-invalid 时说明缺口或反证，用准确指标名写出需核查的内容，并给出原文语言的检索词。
-不假造预期引文。若有矛盾，补检须核查反证或消歧，不预设关系成立。
-valid 时两个数组均为空。诊断只用于补检。'''
-    response = client.chat.completions.create(model=model, temperature=0, max_tokens=2000,
-        response_format={'type':'json_object'}, extra_body={'thinking':{'type':'disabled'}},
-        messages=[{'role':'system','content':instruction}, {'role':'user','content':prompt}])
-    choice = response.choices[0]
-    if choice.finish_reason != 'stop':
-        raise ValueError(f'Validator feedback incomplete: {choice.finish_reason}')
-    result = parse_feedback(choice.message.content or '')
-    result['model'] = response.model
-    result['response_id'] = response.id
-    result['usage'] = response.usage.model_dump() if response.usage else None
-    return result
-
-
 def validate_relation_conditions(client, model: str, triplet: dict) -> dict:
-    """Only the model determines semantics; no name/regex verdict overrides."""
+    """Judge one candidate for either workflow using only its selected evidence."""
     from semantic_judgment import judge_triplet
     return judge_triplet(client, model, triplet, 'validator')
 
@@ -335,11 +308,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--model",
-        default=(os.getenv("VLLM_MODEL", "Qwen/Qwen3-32B-AWQ")
-                 if os.getenv("EXTRACTION_BACKEND") == "vllm"
-                 else os.getenv("DEEPSEEK_MODEL", "deepseek-chat")),
+        default=default_model(),
         help=(
-            "Model selector. Defaults to DEEPSEEK_MODEL or deepseek-chat. "
+            "Model selector. Defaults to the configured extraction backend's model. "
             "Pass 'gpt' to use gpt-5-mini-2025-08-07."
         ),
     )

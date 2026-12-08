@@ -30,6 +30,7 @@ def annotate_scientometrics(data):
     spellings = {}
     for name in rank:
         spellings.setdefault(_name_key(name), set()).add(name)
+    alternative_pairs = set()
     for t in triplets:
         t.pop('relation_constraint_conflict', None)
         # Relation generation may replace NBSPs or typographic hyphens in the
@@ -53,9 +54,18 @@ def annotate_scientometrics(data):
                  and ((st == 'Paper' and bool(paper) and s == paper)
                       or (st == 'Indicator' and s in rank and s != d)))
         if valid and r == 'alternative_to':
-            # Canonical orientation of a symmetric edge, not a direction error.
+            # Check uniqueness after both orientations map to the same pair.
             if rank[s] > rank[d]:
-                t['source_entity_instance'], t['target_entity_instance'] = d, s
+                s, d = d, s
+                t['source_entity_instance'], t['target_entity_instance'] = s, d
+            pair = (s, d)
+            valid = pair not in alternative_pairs
+            if not valid:
+                t['relation_constraint_conflict'] = dict(
+                    reason='duplicate_alternative_to',
+                    stage='ontology',
+                    resolution='first candidate retained')
+            alternative_pairs.add(pair)
         t['ontology_conformed'] = bool(valid)
     enforce_relation_exclusivity(data)
     return sum(t['ontology_conformed'] for t in triplets), sum(not t['ontology_conformed'] for t in triplets)

@@ -115,10 +115,6 @@ class RetrievalConfig:
     score_fusion: str = 'early_linear'
 
 
-RELATION_CHAIN_350 = RetrievalConfig(method='chains', strategy='bounded', chars=350, sentences=2,
-                                     dense=.5, anchor=.3, edge=1.5)
-
-
 class FrozenBGE:
     """BAAI/bge-small-en-v1.5, CLS pooling followed by L2 normalization."""
     model = 'BAAI/bge-small-en-v1.5'
@@ -392,6 +388,8 @@ class RetrievalIndex(EvidenceIndex):
         return max(orientations,key=lambda row:row[:3])[-1]
 
     def rank(self, candidate, query, excluded=(), limit=12):
+        if not self.units or limit <= 0:
+            return []
         cfg = self.config
         source, target = endpoint_names(candidate)
         key = source, target, candidate['relation'], query, cfg
@@ -467,41 +465,28 @@ class RetrievalIndex(EvidenceIndex):
                         if last != i:
                             transition = cfg.edge*graph[last,i]-cfg.redundancy*overlap[last,i]
                     extensions.append((score+float(role[i])+transition, path+(i,)))
-            ordered=sorted(extensions,key=lambda s:(-s[0],s[1]))
-            if cfg.beam_policy=='score':
-                states=ordered[:cfg.beam]
-            else:
-                # Keep alternative witnesses alive without changing typed
-                # conditions, transition scores, or the beam-size budget.
-                if cfg.beam_policy not in {'terminal','prefix','endpoints'}:
-                    raise ValueError(f'Unknown beam policy {cfg.beam_policy}')
-                states=[];seen=set()
-                for item in ordered:
-                    path=item[1]
-                    key=(path[-1] if cfg.beam_policy=='terminal' else
-                         (path[:-1] or path) if cfg.beam_policy=='prefix' else
-                         (path[0],path[-1]))
-                    if key not in seen:
-                        states.append(item);seen.add(key)
-                    if len(states)==cfg.beam:break
-                if len(states)<cfg.beam:
-                    chosen={path for _,path in states}
-                    states.extend(item for item in ordered if item[1] not in chosen)
-                    states=states[:cfg.beam]
-                states=sorted(states,key=lambda s:(-s[0],s[1]))
+            states = sorted(extensions, key=lambda item: (-item[0], item[1]))[:cfg.beam]
+        return self.pool_ranked_chains(states, base, affinity, available, limit)
+
+    def pool_ranked_chains(self, states, base, affinity, available, limit):
+        """Flatten ranked chain paths and fill the remaining slots by relevance."""
         selected = []
+        seen = set()
         for score, path in states:
             for i in path:
                 if len(selected) == limit:
                     return self.order_chain_pool(selected,base,affinity)
-                if available[i]:
+                uid = self.units[i].id
+                if available[i] and uid not in seen:
                     selected.append((score/affinity.shape[0], i))
-                    available[i] = False
+                    seen.add(uid)
         for i in np.argsort(-(.5*base+.5*affinity.max(axis=0)),kind='stable'):
             if len(selected) == limit:
                 break
-            if available[i]:
+            uid = self.units[i].id
+            if available[i] and uid not in seen:
                 selected.append((float(base[i]), int(i)))
+                seen.add(uid)
         return self.order_chain_pool(selected,base,affinity)
 
     def order_chain_pool(self, selected, base, affinity):

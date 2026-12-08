@@ -20,14 +20,19 @@ sys.path.insert(0, str(ROOT / 'extraction'))
 from llm_backend import add_backend_argument, configure_backend, adapt_request, openai_client as OpenAI
 from dotenv import load_dotenv
 from openai.types.chat import ChatCompletion
-from extract_md_deepseek import extract, verify_evidence
+from extract_md_deepseek import (
+    EXTRACTION_REQUESTS, RELATION_EXTRACTION_PROMPT, RELATION_EXTRACTION_PROMPT_PATH,
+    extract, load_extraction_candidates, public_extraction, verify_evidence,
+)
 from evidence_index import EvidenceIndex
 from evidence_schema import EVIDENCE_MATCH_CONFIG
+from evidence_selection import DEFAULT_EVIDENCE_MAX_CHARS
 from scientometrics_ontology import annotate_scientometrics
 from relation_evidence import collect_indexed_evidence
 from evaluation_agent import evaluate_triplet_assessment
 from validation_agent import parse_label
-from prompts_zh import VALIDATION_PROMPT, multi_evidence_evaluation_prompt
+from prompts_zh import multi_evidence_evaluation_prompt
+from semantic_prompts import RELATIONS, judge_instruction
 from triplet_metrics import table3, write_report
 
 
@@ -46,7 +51,7 @@ def main():
     p.add_argument('--extraction-thinking',choices=('enabled','disabled'),default='enabled')
     p.add_argument('--extraction-max-tokens',type=int,default=32768)
     p.add_argument('--extract-only', action='store_true',
-                   help='只运行联合清单和一次全部关系抽取，不运行后续流程')
+                   help='只运行实体抽取、实体核验和关系抽取')
     from compact_evidence import add_retrieval_arguments, create_index, retrieval_metadata
     add_retrieval_arguments(p)
     p.add_argument('--repair-attempts', type=int, default=0,
@@ -70,16 +75,19 @@ def main():
     model = backend.model
     config = dict(document_path=str(args.markdown.resolve()), document_sha256=index.sha256 if index else hashlib.sha256(text.encode()).hexdigest(),
         characters=len(text), service=backend.public_config(), model=model, workers=args.workers, fresh_entity_extraction=True,
-        extraction_stages=['paper_indicator_inventory', 'all_relations'],
-        extraction_requests=2, extraction_only=args.extract_only,
+        extraction_stages=['paper_indicator_inventory', 'indicator_inventory_review', 'all_relations'],
+        extraction_requests=EXTRACTION_REQUESTS, extraction_only=args.extract_only,
+        relation_extraction_prompt_sha256=hashlib.sha256(RELATION_EXTRACTION_PROMPT.encode()).hexdigest(),
         fulltext_evidence_recovery=False,
         extraction_thinking=args.extraction_thinking, extraction_max_tokens=args.extraction_max_tokens,
         evidence_matching=dict(EVIDENCE_MATCH_CONFIG),
         historical_candidates_used=False, external_cache_used=False,
         selector='coherent', validator_feedback=not args.extract_only, targeted_expansion=not args.extract_only,
         pool_size=12, max_expansions=1, limit=8 if args.evidence_retrieval=='compact' else 6,
-        core_limit=6, context_margin=2 if args.evidence_retrieval=='compact' else 0, max_chars=14000,
-        validator_sha256=hashlib.sha256(VALIDATION_PROMPT.encode()).hexdigest(),
+        core_limit=6, context_margin=2 if args.evidence_retrieval=='compact' else 0,
+        max_chars=None if args.evidence_retrieval=='compact' else DEFAULT_EVIDENCE_MAX_CHARS,
+        validator_prompt_sha256={relation: hashlib.sha256(judge_instruction(relation, 'validator').encode()).hexdigest()
+                                 for relation in RELATIONS},
         evaluator_sha256=hashlib.sha256(multi_evidence_evaluation_prompt().encode()).hexdigest())
     if not args.extract_only and args.evidence_retrieval=='compact':
         from dataclasses import asdict
@@ -97,8 +105,9 @@ def main():
     names = ['llm_backend.py','extract_md_deepseek.py', 'evidence_index.py', 'evidence_selection.py',
                  'evidence_schema.py', 'relation_evidence.py', 'scientometrics_ontology.py',
                  'prompts_zh.py', 'validation_agent.py', 'evaluation_agent.py', 'evaluation_rubric.py', 'triplet_metrics.py',
-                 'experiments/full_first_paper.py']
-    names += ['evidence_chunking.py','evidence_retrieval.py','compact_evidence.py']
+                 'experiments/full_first_paper.py', RELATION_EXTRACTION_PROMPT_PATH.name]
+    names += ['evidence_chunking.py','evidence_retrieval.py','compact_evidence.py',
+              'rcec_rule_queries.py','rcec_score_fusion.py']
     names += ['entity_names.py','extraction_policy.py','semantic_prompts.py','semantic_judgment.py','judgment_policy.py']
     for name in names:
         raw = (ROOT / 'extraction' / name).read_bytes()
@@ -142,14 +151,14 @@ def main():
     try:
         dest = out / '01_direct_extraction.json'
         if dest.exists():
-            data = json.loads(dest.read_text())
+            data = load_extraction_candidates(json.loads(dest.read_text()))
         else:
             data = perform(lambda cl:extract(cl, model, text, args.extraction_max_tokens,args.extraction_thinking))
-            save(dest, data)
+            save(dest, public_extraction(data))
         print('Fresh entities:', len(data['entities_extracted']), 'direct candidates:',
               len(data['kg_extraction_triplets']), flush=True)
         if args.extract_only:
-            summary = dict(complete=True, scope='extraction_only', extraction_requests=2,
+            summary = dict(complete=True, scope='extraction_only', extraction_requests=EXTRACTION_REQUESTS,
                 indicator_entities=len(data['entities_extracted']),
                 direct_candidates=len(data['kg_extraction_triplets']),
                 elapsed_seconds_this_invocation=round(time.monotonic()-started, 2),
@@ -162,13 +171,12 @@ def main():
         annotate_scientometrics(data)
         save(out / '03_ontology.json', data)
         stage = 'evidence_and_validation'
-        oriented = {}
         if args.evidence_retrieval=='compact':
             for i,t in enumerate(data['kg_extraction_triplets']):
                 if not t['ontology_conformed'] or (out/'validation_checkpoints'/f'{i:04d}.json').exists():
                     continue
-                oriented[i] = index.orient_alternative(t) if t['relation']=='alternative_to' else dict(t)
-                index.rank(oriented[i],retrieval_query(oriented[i]))
+                oriented = index.orient_alternative(t) if t['relation']=='alternative_to' else t
+                index.rank(oriented,retrieval_query(oriented))
 
         def validate(item):
             i, original = item
@@ -178,7 +186,7 @@ def main():
             t = copy.deepcopy(original)
             if t['ontology_conformed']:
                 def collect(cl):
-                    candidate = copy.deepcopy(oriented.get(i,original))
+                    candidate = copy.deepcopy(original)
                     collect_indexed_evidence(candidate,index,cl,model)
                     return candidate
                 t = perform(collect)
@@ -213,11 +221,9 @@ def main():
         rows = table3(data['kg_extraction_triplets'])
         write_report(rows, out, 'table3', [out / '05_evaluated.json'])
         kept = [t for t in data['kg_extraction_triplets'] if all(t[f] for f in ('ontology_conformed', 'evidence_validated', 'valid'))]
-        save(out / 'final_graph.json', dict(title=data['title'], paper_entity=data['paper_entity'],
-            entities_extracted=data['entities_extracted'], retained_triplets=kept,
-            retention_rule='ontology_conformed AND evidence_validated AND valid; eval is not a filter'))
+        save(out / 'final_graph.json', public_extraction(data, kept))
         summary = dict(complete=True, indicator_entities=len(data['entities_extracted']),
-            direct_candidates=len(json.loads((out / '01_direct_extraction.json').read_text())['kg_extraction_triplets']),
+            direct_candidates=len(data['kg_extraction_triplets']),
             kept=len(kept), evaluator_positive_kept=sum(t['eval'] for t in kept),
             c_triplet=sum(t['eval'] for t in kept)/len(kept) if kept else None,
             elapsed_seconds_this_invocation=round(time.monotonic()-started, 2),

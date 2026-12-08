@@ -24,9 +24,9 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
-首次配置科学计量流程时，将 [`extraction/.env.example`](extraction/.env.example) 复制为 `extraction/.env`。新旧流程均支持 `--backend deepseek`（默认，含 [CUC](extraction/README.md#cuc模型api接入)）、[`vllm`](extraction/README.md#vllm-服务商接入) 和 [`zrshuiwu`](extraction/README.md#zrshuiwu-服务商接入)，分别读取 `DEEPSEEK_*`、`VLLM_*` 和 `ZRSHUIWU_*` 配置。基址填到 API 根路径，不加 `/chat/completions`。
+首次配置科学计量流程时，将 [`extraction/.env.example`](extraction/.env.example) 复制为 `extraction/.env`。新旧流程均支持 `--backend deepseek`（含 [CUC](extraction/README.md#cuc模型api接入)）、[`vllm`](extraction/README.md#vllm-服务商接入) 和 [`zrshuiwu`](extraction/README.md#zrshuiwu-服务商接入)（默认，模型 `deepseek-v4.1-flash-1017-b`），分别读取 `DEEPSEEK_*`、`VLLM_*` 和 `ZRSHUIWU_*` 配置。基址填到 API 根路径，不加 `/chat/completions`。
 
-`python extraction/check_api.py --backend deepseek` 会发送两条请求，检查 JSON 抽取和二元标签接口；换用其他服务时替换后端名称。[vLLM 专用诊断](scripts/README_vllm.md)和[中转服务探测](scripts/probe_zrshuiwu.py)不参与正式抽取。
+`python extraction/check_api.py` 会向默认服务发送两条请求，检查 JSON 抽取和二元标签接口。可用 `--backend` 指定其他服务。[vLLM 专用诊断](scripts/README_vllm.md)和[中转服务探测](scripts/probe_zrshuiwu.py)不参与正式抽取。
 
 ## PDF 转 Markdown
 
@@ -55,13 +55,13 @@ python extraction/extract_md_deepseek.py \
   --paper-id paper_001 --output-root reports/scientometrics_single
 ```
 
-新旧流程均使用 2 次全文请求：先联合抽取论文信息、指标实体及属性，再基于该清单抽取全部 8 种关系。新流程第二次只输出关系，证据留给后续检索；旧流程同时输出连续的原文 `paragraph`。两边均禁止新增清单外端点；属性及别名只用于约束和定位，不能代替原文关系证据。
+新旧流程使用相同的候选抽取过程。V5 联合抽取论文标题、DOI、原文摘要和结构化指标实体，随后独立复核。第三次全文请求使用 [V6 关系抽取提示词](extraction/relation_extraction_v6.md)，基于审核后的清单抽取八类关系及各自的子类型。`component_of` 仅抽取直接计算依赖。新旧流程均先做本体检查。对通过的候选，新流程检索原文片段，旧流程逐条发一次全文请求，将摘录存入 `evidence` 字符串数组。旧单篇入口可用 `--candidates` 复用已保存的候选。
 
-新流程默认开启抽取推理，单篇可用 `--thinking disabled` 关闭，带完整记录的单篇和批量入口用 `--extraction-thinking disabled`。两种单篇入口均支持 `--extract-only`，只保存原始抽取结果。完整运行默认使用[本地 BGE 检索模型](extraction/README.md#默认检索与语义分片)；未配置权重时可用 `--evidence-retrieval sparse` 改用稀疏检索。
+新流程默认开启抽取推理。基础单篇入口可用 `--thinking disabled` 关闭，带完整记录的单篇和批量入口使用 `--extraction-thinking disabled`。各单篇入口的 `--extract-only` 在关系候选保存后结束。新流程默认使用本地 BGE 检索模型，也可用 `--evidence-retrieval sparse` 选择稀疏检索。见[检索和分片说明](extraction/README.md#默认检索与语义分片)。
 
 1. 本体检查核对候选的端点、关系类型和方向，并检查互斥：同一有向指标对的合法候选同时含有 `variant_of` 和 `derived_from` 时，两条均标记为本体冲突，不进入关系证据检索与 Validator。
-2. 新流程按完整句子、带引导文字和变量定义的公式块、整表分片，不使用固定字符窗口。默认每条候选首轮最多检索 12 个原文单元，由模型联合选择最多 6 段核心证据，并可从已召回池补齐最多 2 段相邻上下文，总预算为 14,000 个原文字符。角色覆盖用于诊断；证据数组非空、且每个片段与全文的 RapidFuzz 模糊匹配得分均 ≥ 80 时，才交给 Validator 核验。
-3. Validator 返回 `verdict`、`reason`、`missing_evidence` 和 `search_queries`。首次拒绝后，系统最多根据反馈补检一次，并从合并后的池中重新选证。关系的 `evidence` 是对象数组，每项包含 `id`、`section`、`text`、`start`、`end`。分片与选证直接取原文；`text == markdown[start:end]` 的严格检查仅用于审计，不作为模糊匹配之外的通过条件。每轮检索、选证和验证记录在 `evidence_completion.trace` 中。
+2. 新流程按完整句子、带引导文字和变量定义的公式块、整表分片。默认 RCEC 使用方案 2，对每个关系条件融合结合辅助线索的 BM25 和 BGE 排名，按证据单元得分与连贯奖励做束搜索，保留至多 24 条路径。按路径顺序去重后，每条候选首轮输出至多 12 个原文单元。模型随后联合选择最多 6 段核心证据，并可从检索池补齐最多 2 段相邻上下文。证据数组非空且所有片段的 RapidFuzz 原文匹配得分均 ≥ 80 时，交给 Validator 核验。
+3. 新旧流程共用 Validator，按候选关系对应的成立条件联合核查三元组和原文证据。新流程首次拒绝后最多根据 `missing_evidence` 和 `search_queries` 补检一次，从合并后的池中重新选证并复判。关系的 `evidence` 是对象数组，每项包含 `id`、`section`、`text`、`start`、`end`。分片与选证直接取原文；`text == markdown[start:end]` 的严格检查仅用于审计，不作为模糊匹配之外的通过条件。每轮检索、选证和验证记录在 `evidence_completion.trace` 中。
 4. 关系保留要求 `ontology_conformed`、`evidence_validated`、`valid` 均为 `true`。Evaluator 独立复评全部候选，`eval` 只用于统计。
 
 单篇入口在 `<output-root>/<stage>/<date>/<paper-id>.json` 保存五个阶段的快照，并在 `<output-root>/reports/<date>/<paper-id>/` 生成 `table3.json`、`table3.csv` 和 `table3.md`。阶段目录依次为 `extracted_papers`、`ontology_conformed_papers`、`evidence_validated_papers`、`validated_papers` 和 `evaluated_papers`。默认使用当天日期和 Markdown 文件名。运行时可用 `--no-relation-evidence` 切换到 Top-k 选证，或用 `--evidence-rounds 0` 关闭补检。`--validator-model` 和 `--evaluator-model` 可分别指定验证与评估模型。
@@ -83,9 +83,15 @@ python extraction/batch_extract.py \
 
 `C_triplet` 按阶段计算，为该阶段剩余关系中 Evaluator 判为有效的比例。批次统计按关系条数汇总。该指标反映模型复评结果。
 
+### RCEC 最终实验
+
+方案 2 的参数在开发集冻结。测试集包含 338 篇论文和 2,432 条可评测关系。在 Top‑12 检索输出上，RCEC 的关系通过率和证据召回率分别为 **77.84%** 和 **65.96%**。最强基线 Hybrid + Rerank 为 **72.37%** 和 **59.64%**。复现命令、评价口径和 ABC 消融见 [RCEC 最终实验说明](extraction/README.md#rcec-最终实验)。
+
 ### 旧科学计量基线
 
-旧基线隔离加载 `cb2e962` 的 8 个冻结模块。它复用当前的全文抽取和独立 Evaluator，保留字符串 `paragraph`、旧本体和原文证据核验，Validator 使用 `LEGACY_VALIDATION_PROMPT`。旧流程默认关闭抽取推理，可用 `--thinking enabled` 开启。单篇和批量对照应使用与新流程不同的输出目录。参见[旧基线说明](extraction/experiments/migrated_baseline/README.md)。
+旧基线完整运行会隔离加载 `cb2e962` 的 8 个冻结模块，沿用旧本体和原文模糊匹配。共享 Validator 对每条送验候选只判断一次，保存 `valid` 或 `invalid`。共享 Evaluator 独立复评。默认关闭实体、关系抽取和直接取证的模型推理，可用 `--thinking enabled` 开启。完整运行和配对实验各用独立输出目录。见[旧基线说明](extraction/experiments/migrated_baseline/README.md)。
+
+固定候选对照时，用新流程生成的 `01_direct_extraction.json` 作为共享候选。旧单篇入口加 `--candidates` 和 `--evidence-only`，先做本体检查，再为通过的候选取证并生成 `02_relation_evidence.json`，在原文匹配前结束。配对实验将两组证据交给同一个 Validator 单独判定。见[固定候选对照命令](extraction/README.md#固定候选与独立取证)。
 
 ```bash
 python -m extraction.experiments.migrated_baseline --check-only

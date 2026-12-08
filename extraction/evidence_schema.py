@@ -1,4 +1,4 @@
-"""Array evidence I/O; legacy paragraphs are read-only compatibility inputs."""
+"""Source evidence I/O for quote arrays, indexed spans and historical paragraphs."""
 import json
 from rapidfuzz import fuzz
 
@@ -34,7 +34,7 @@ def verify_units(triplet, markdown):
 
 
 def match_units(triplet, markdown, threshold=80.0):
-    """Apply the frozen legacy extract.verify_evidence score to every array item.
+    """Apply the same source match score to each quote or indexed span.
 
     Offsets remain an audit field, not an additional exact-match acceptance gate.
     Never concatenate nonadjacent evidence into a synthetic paragraph.
@@ -44,7 +44,7 @@ def match_units(triplet, markdown, threshold=80.0):
     units = evidence_items(triplet)
     checks = []
     for i, unit in enumerate(units):
-        text = unit.get('text') if isinstance(unit, dict) else None
+        text = unit.get('text') if isinstance(unit, dict) else unit
         nonempty = isinstance(text, str) and bool(text.strip()) and bool(markdown.strip())
         score = 0.0
         if nonempty:

@@ -12,12 +12,12 @@ import argparse
 import concurrent.futures
 import datetime as dt
 import json
-import os
 from functools import partial
 from pathlib import Path
 from typing import Iterable
 
 from dotenv import load_dotenv
+from llm_backend import default_model
 from prompts_zh import EVALUATION_PROMPT, multi_evidence_evaluation_prompt
 from evidence_schema import evidence_text
 from validation_agent import create_client, generate_label, resolve_model, parse_label
@@ -247,11 +247,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--model",
-        default=(os.getenv("VLLM_MODEL", "Qwen/Qwen3-32B-AWQ")
-                 if os.getenv("EXTRACTION_BACKEND") == "vllm"
-                 else os.getenv("DEEPSEEK_MODEL", "deepseek-chat")),
+        default=default_model(),
         help=(
-            "Model selector. Defaults to DEEPSEEK_MODEL or deepseek-chat. "
+            "Model selector. Defaults to the configured extraction backend's model. "
             "Pass 'gpt' to use gpt-5-mini-2025-08-07."
         ),
     )

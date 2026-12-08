@@ -21,7 +21,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--model', default='deepseek-v4.1-flash-1017')
+    parser.add_argument('--model', default=os.getenv('ZRSHUIWU_MODEL') or 'deepseek-v4.1-flash-1017-b')
     parser.add_argument('--identity-checks', action='store_true',
                         help='额外检查不存在的模型名是否被拒绝；不能据此认证底层模型')
     parser.add_argument('--prompt', default='hi')
